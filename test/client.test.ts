@@ -6,6 +6,47 @@ const withPassword = { baseUrl: BASE, credentials: { username: 'kiet', password:
 const auth = (n: number) => json({ auth_token: `token-${n}`, refresh: `refresh-${n}` });
 const bearer = (call: Call | undefined) => call?.headers['authorization'];
 
+describe('an answer from Taiga', () => {
+  const answered = (response: () => Response) =>
+    new TaigaClient({ baseUrl: BASE, token: 't' }, fakeTaiga(response).fetch).currentUser();
+
+  it('that is not JSON is explained, not passed on as a parser error', async () => {
+    await expect(answered(() => new Response('<html>Hello</html>'))).rejects.toThrow(
+      /the answer is not JSON\. Check TAIGA_URL/,
+    );
+  });
+
+  it('that never ends is cut off', async () => {
+    let sent = 0;
+    const endless = () =>
+      new Response(
+        new ReadableStream({
+          pull: (controller) => {
+            sent++;
+            controller.enqueue(new Uint8Array(1024 * 1024));
+          },
+        }),
+      );
+    await expect(answered(endless)).rejects.toThrow(/this server reads up to 25\.0 MB/);
+    expect(sent).toBeLessThan(30);
+  });
+
+  it('that stops halfway says what to do', async () => {
+    const broken = (reason: Error) => () =>
+      new Response(
+        new ReadableStream({
+          pull: (controller) => controller.error(reason),
+        }),
+      );
+    await expect(answered(broken(new DOMException('slow', 'TimeoutError') as Error))).rejects.toThrow(
+      'Taiga took too long to send its answer. Try again in a moment.',
+    );
+    await expect(answered(broken(new Error('reset')))).rejects.toThrow(
+      'The connection to Taiga broke while reading its answer. Try again in a moment.',
+    );
+  });
+});
+
 describe('TaigaClient sign-in', () => {
   it('signs in on first use and sends the token as a bearer', async () => {
     const taiga = fakeTaiga((call) => (call.path === '/auth' ? auth(1) : json(USER)));

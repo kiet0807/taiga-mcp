@@ -1,15 +1,17 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { answer, assignee, fileSize, line, status, truncate } from '../format.js';
-import type { TaigaClient } from '../taiga/client.js';
+import { answer, assignee, fileSize, line, part, status, truncate } from '../format.js';
+import { DESCRIPTION_SHOWN, type TaigaClient } from '../taiga/client.js';
 import type { ItemDetail, ItemKind } from '../taiga/types.js';
 import { project, READ_ONLY } from './shared.js';
 
 const KIND: Record<ItemKind, string> = { story: 'User story', issue: 'Issue', epic: 'Epic', task: 'Task' };
 
-/** Enough for a real description; a pasted log or stack trace is cut. */
-const DESCRIPTION_MAX = 4000;
-const COMMENT_MAX = 600;
+/** When only the description is asked for, much more of it fits in one answer. */
+const DESCRIPTION_PART = 20_000;
+/** What the comments of one answer may take together, and the least each of them gets. */
+const COMMENTS_BUDGET = 12_000;
+const COMMENT_MIN = 600;
 const COMMENTS_DEFAULT = 5;
 const COMMENTS_MAX = 50;
 
@@ -37,7 +39,16 @@ export function registerGetItem(server: McpServer, taiga: TaigaClient): void {
           .default(COMMENTS_DEFAULT)
           .describe(
             `How many of the latest comments to read (default ${COMMENTS_DEFAULT}, at most ${COMMENTS_MAX}). ` +
-              'Raise it when the answer says there are more and the discussion matters; 0 for none.',
+              'Raise it when the answer says there are more and the discussion matters; 0 for none. ' +
+              'The fewer you ask for, the more is shown of each long one.',
+          ),
+        description_from: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe(
+            'Read only the description, from this character on. For a long description: the answer without it says where to go on.',
           ),
         changes_page: z
           .number()
@@ -58,18 +69,34 @@ export function registerGetItem(server: McpServer, taiga: TaigaClient): void {
       },
       annotations: READ_ONLY,
     },
-    answer(async (args) =>
-      describe(
-        await taiga.getItem(args.project, args.ref, {
-          comments: args.comments,
-          changes: args.changes,
-          changesPage: args.changes_page,
-        }),
-        taiga.writable,
-      ),
-    ),
+    answer(async (args) => {
+      if (args.description_from !== undefined) {
+        const item = await taiga.getItem(args.project, args.ref, { comments: 0 });
+        return [
+          `${KIND[item.kind]} #${item.ref}: ${item.subject}`,
+          versionLine(item, taiga.writable),
+          `Description:\n${descriptionPart(item.description, args.description_from, DESCRIPTION_PART)}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      }
+      const item = await taiga.getItem(args.project, args.ref, {
+        comments: args.comments,
+        changes: args.changes,
+        changesPage: args.changes_page,
+      });
+      return describe(item, taiga.writable);
+    }),
   );
 }
+
+const descriptionPart = (description: string | undefined, from: number, max: number) =>
+  description
+    ? part(description, from, max, (next) => `get_item again with \`description_from\`: ${next}`)
+    : '(empty)';
+
+const versionLine = (item: ItemDetail, writable: boolean) =>
+  writable && item.version !== undefined ? `Version: ${item.version} (pass it to update_item)` : undefined;
 
 /** `writable`: also give the version a change must be based on. */
 function describe(item: ItemDetail, writable: boolean): string {
@@ -82,15 +109,13 @@ function describe(item: ItemDetail, writable: boolean): string {
     ['Tags', item.tags.join(', ') || undefined],
     ['Created', item.created && `${item.created}${item.createdBy ? ` by ${item.createdBy}` : ''}`],
     ['Last changed', item.modified],
-    [
-      'Version',
-      writable && item.version !== undefined ? `${item.version} (pass it to update_item)` : undefined,
-    ],
   ];
   const sections = [
     `${KIND[item.kind]} #${item.ref}: ${item.subject}`,
-    facts.flatMap(([label, value]) => (value ? [`${label}: ${value}`] : [])).join('\n'),
-    `Description:\n${item.description ? truncate(item.description, DESCRIPTION_MAX) : '(empty)'}`,
+    [...facts.flatMap(([label, value]) => (value ? [`${label}: ${value}`] : [])), versionLine(item, writable)]
+      .filter(Boolean)
+      .join('\n'),
+    `Description:\n${descriptionPart(item.description, 0, DESCRIPTION_SHOWN)}`,
   ];
   if (item.customFields.length > 0) {
     sections.push(
@@ -134,6 +159,7 @@ function describe(item: ItemDetail, writable: boolean): string {
     );
   }
   if (item.comments !== undefined) {
+    const max = Math.max(COMMENT_MIN, Math.floor(COMMENTS_BUDGET / Math.max(1, item.comments.length)));
     sections.push(
       item.comments.length === 0
         ? 'Comments: none.'
@@ -143,7 +169,7 @@ function describe(item: ItemDetail, writable: boolean): string {
               : item.totalComments
           }, newest first):\n` +
             item.comments
-              .map((comment) => `- ${comment.date} ${comment.author}: ${truncate(comment.text, COMMENT_MAX)}`)
+              .map((comment) => `- ${comment.date} ${comment.author}: ${truncate(comment.text, max)}`)
               .join('\n'),
     );
   }

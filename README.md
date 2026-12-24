@@ -125,7 +125,9 @@ A large file would use up the model's context, so no answer is longer than 20,00
 - A larger one comes back as an overview first: each sheet with its size and first 10 rows, or the first line of every page, or the first 60 lines.
 - From there the model asks for the part it needs: `sheet` and `rows` (`"120-300"`), `pages` (`"3-5"`), or `find` with words, which returns only the rows or lines that contain them. Every answer ends by saying how to get the next part.
 
-Files larger than 10 MB are not downloaded. A file is fetched from the signed address Taiga gives, without the Taiga token, and what was read is kept in memory for 10 minutes so that asking for another part does not download it again. The cache is keyed by the checksum Taiga reports for the file: whoever can name a checksum has been shown that very file by Taiga.
+Files larger than 10 MB are not downloaded. A file is fetched from the signed address Taiga gives, without the Taiga token, and what was read is kept in memory for 10 minutes so that asking for another part does not download it again. The cache is keyed by the address of the Taiga and the checksum of the file as computed here, so one Taiga can neither plant a file for the users of another nor ask for theirs.
+
+Office files and PDFs are read in a separate thread, for at most 20 seconds and with at most 256 MB of memory. A file made to hang or exhaust its reader costs that one answer, not the server. Dates and percentages in a sheet come out as the sheet shows them (`2026-03-12`, `45%`).
 
 ## Setup
 
@@ -217,15 +219,17 @@ MCP_SECRET="$(openssl rand -base64 48)" \
 pnpm start:http
 ```
 
-| Variable       | Meaning                                                                                                                                                           |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TAIGA_URL`    | The Taiga people sign in to. With `ANY_TAIGA` it only pre-fills the address field, and may be left out                                                            |
-| `ANY_TAIGA`    | `true` lets each person type the address of their own Taiga                                                                                                       |
-| `ALLOW_WRITES` | `true` offers each person, at sign-in, to let their app create and change items (off by default). Turning it off takes writing away from every connection at once |
-| `PUBLIC_URL`   | The address people reach this server at, without a path. Must be `https://` (except on `localhost`)                                                               |
-| `MCP_SECRET`   | At least 32 random characters. Encrypts everything the server hands out; changing it signs everyone out                                                           |
-| `PORT`         | Port to listen on (default 3000)                                                                                                                                  |
-| `TRUST_PROXY`  | How many proxies sit in front of the server (default 1 when hosted, 0 on `localhost`)                                                                             |
+| Variable        | Meaning                                                                                                                                                           |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TAIGA_URL`     | The Taiga people sign in to. With `ANY_TAIGA` it only pre-fills the address field, and may be left out                                                            |
+| `ANY_TAIGA`     | `true` lets each person type the address of their own Taiga                                                                                                       |
+| `ALLOW_WRITES`  | `true` offers each person, at sign-in, to let their app create and change items (off by default). Turning it off takes writing away from every connection at once |
+| `PUBLIC_URL`    | The address people reach this server at, without a path. Must be `https://` (except on `localhost`)                                                               |
+| `MCP_SECRET`    | At least 32 random characters. Encrypts everything the server hands out; changing it signs everyone out                                                           |
+| `OPERATOR_NAME` | The person or team that runs the server, shown on the sign-in page. Set it on any server that others use                                                          |
+| `OPERATOR_URL`  | Where to reach them: `https://` or `mailto:`                                                                                                                      |
+| `PORT`          | Port to listen on (default 3000)                                                                                                                                  |
+| `TRUST_PROXY`   | How many proxies sit in front of the server (default 1 when hosted, 0 on `localhost`)                                                                             |
 
 People connect their app to `PUBLIC_URL` + `/mcp`. Opening `PUBLIC_URL` itself in a browser shows the steps, in English or Vietnamese, for Claude and for other apps. To try it on your machine: put `PUBLIC_URL=http://localhost:3000` and `MCP_SECRET` in `.env` and run `pnpm dev:http`.
 
@@ -262,11 +266,12 @@ What a person sees when an app connects (made-up values):
 - **Taiga has no OAuth of its own**, so the server puts a standard OAuth 2.1 sign-in (PKCE, dynamic client registration) in front of Taiga's username and password. People type their Taiga password into this server's page. It is passed to Taiga once, over HTTPS, and is never stored or logged. Run the server only where the people using it would trust it with that.
 - **The sign-in page says where the person will be sent back to.** Any app can register itself under any name, so the name alone proves nothing; the host that receives the result does.
 - **Nothing is stored.** There is no database. The Taiga address and the Taiga tokens a sign-in produces are encrypted (AES-256-GCM, key derived from `MCP_SECRET`) into the tokens the app holds; the server can read them only while answering that app's request.
-- **Each request stands alone.** A request is answered with the Taiga token of the person who sent it, by a server and a Taiga client created for that request, so nothing one person reads is cached for another.
+- **Each request stands alone.** A request is answered with the Taiga token of the person who sent it, by a server and a Taiga client created for that request, and what Taiga answers is not kept. The one exception is attached files, kept in memory for 10 minutes (see [Reading attached files](#reading-attached-files)).
 - **Sessions follow Taiga's.** An access token lasts as long as the Taiga token inside it (24 hours by default) and is renewed through Taiga's own refresh token (8 days by default). After that the person signs in again.
 - **A typed address cannot lead inside.** With `ANY_TAIGA`, the server calls hosts that strangers name. Only host names over HTTPS are accepted, and every connection is checked when it is made: a name that resolves to a private, loopback or link-local address is refused, including after a redirect. A server for one Taiga skips this check, so that a company can point it at a Taiga on its own network.
 - **Limits of having no storage:** a connection cannot be revoked from the server before its tokens run out (short of changing `MCP_SECRET`, which ends everyone's), and an authorization code is kept from being used twice only within one running process. PKCE covers the rest.
-- Sign-in attempts are limited to 10 per 15 minutes per address.
+- Sign-in attempts are limited to 10 per 15 minutes per address, and each connection to 120 requests per minute.
+- **The sign-in page says who runs the server** (`OPERATOR_NAME`, `OPERATOR_URL`), that it is not part of Taiga, and what happens with the password and the data. Without `OPERATOR_NAME` it warns that nobody has said who runs it. A person can also turn back there: the app is told that access was refused.
 - **Writing is a separate choice.** With `ALLOW_WRITES`, the sign-in page has a box, unticked by default, that lets the app create items, change them and comment. The person's choice is sealed into their tokens (scope `read` or `read write`) and survives renewal. Apps that registered before writing existed still see the box: the person decides, not the scope the app asked for.
 
 ## Development

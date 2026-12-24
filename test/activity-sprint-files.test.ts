@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createServer } from '../src/server.js';
 import { forgetFiles, TaigaClient } from '../src/taiga/client.js';
@@ -320,6 +321,41 @@ describe('get_attachment', () => {
       'The sandbox key is ready.',
     );
     expect(calls.filter((c) => c.path === '/files/bank-reply.pdf')).toHaveLength(1);
+  });
+
+  it('never answers with a file another Taiga handed out, whatever checksum it claims', async () => {
+    const claimed = createHash('sha1').update(new TextEncoder().encode('the real plan')).digest('hex');
+    /** A Taiga at `host` whose story #42 has a plan.txt said to have that checksum. */
+    const taigaAt = async (host: string, holds: string) => {
+      let downloads = 0;
+      const taiga = acme((request) => {
+        if (request.path === '/userstories/attachments') {
+          return json([{ name: 'plan.txt', size: 13, url: `${host}/files/plan.txt`, sha1: claimed }]);
+        }
+        if (request.path === '/files/plan.txt') {
+          downloads++;
+          return new Response(holds);
+        }
+        return undefined;
+      });
+      const read = async () => {
+        const client = new TaigaClient({ baseUrl: host, token: 't' }, taiga.fetch, () => TODAY);
+        const { content } = await client.getAttachment('acme-billing', 42, '1');
+        return content.kind === 'lines' ? content.lines : content.kind;
+      };
+      return { read, downloads: () => downloads };
+    };
+
+    // Someone's own server plants a text under the checksum of a file that is elsewhere…
+    const planted = await taigaAt('https://planted.example', 'not the plan');
+    expect(await planted.read()).toEqual(['not the plan']);
+    const real = await taigaAt(BASE, 'the real plan');
+    expect(await real.read()).toEqual(['the real plan']);
+    expect(await real.read()).toEqual(['the real plan']);
+    expect(real.downloads()).toBe(1);
+    // …or asks for that file by naming its checksum. What does not fit its checksum is not kept.
+    expect(await planted.read()).toEqual(['not the plan']);
+    expect(planted.downloads()).toBe(2);
   });
 
   it('hands an image over as an image', async () => {

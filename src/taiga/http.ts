@@ -24,10 +24,71 @@ export interface Page<T> {
 const TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 
+/** A list of everything in a large project is a few MB; more than this is not an answer to a question. */
+const JSON_MAX_BYTES = 25 * 1024 * 1024;
+
 const megabytes = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 /** `size` is what was seen so far, so it may be less than the whole file. */
 const tooLarge = (size: number, max: number) =>
   `The file is at least ${megabytes(size)}; this server reads files up to ${megabytes(max)}. Open it in Taiga instead.`;
+
+const tooLong = (size: number, max: number) =>
+  `Taiga's answer is at least ${megabytes(size)}; this server reads up to ${megabytes(max)}. Ask for less at once.`;
+
+/** The body of an answer, up to `max` bytes; `refusal` words the error for a longer one. */
+async function readBody(
+  response: Response,
+  max: number,
+  refusal: (size: number, max: number) => string,
+  what: string,
+): Promise<Uint8Array> {
+  const declared = Number(response.headers.get('content-length') ?? Number.NaN);
+  if (declared > max) {
+    await response.body?.cancel();
+    throw new TaigaError(refusal(declared, max), 413);
+  }
+  // The declared length may be missing or wrong: count while reading.
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = response.body?.getReader();
+  while (reader !== undefined) {
+    let part: Awaited<ReturnType<typeof reader.read>>;
+    try {
+      part = await reader.read();
+    } catch (error) {
+      const slow = error instanceof Error && error.name === 'TimeoutError';
+      throw new TaigaError(
+        `${slow ? 'Taiga took too long to send' : 'The connection to Taiga broke while reading'} ${what}. Try again in a moment.`,
+      );
+    }
+    if (part.done) break;
+    size += part.value.byteLength;
+    if (size > max) {
+      await reader.cancel();
+      throw new TaigaError(refusal(size, max), 413);
+    }
+    chunks.push(part.value);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return bytes;
+}
+
+/** The JSON a Taiga answered with, refusing one that is too long or not JSON. */
+export async function readJson<T>(response: Response, max = JSON_MAX_BYTES): Promise<T> {
+  const bytes = await readBody(response, max, tooLong, 'its answer');
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+  } catch {
+    throw new TaigaError(
+      'What answered is not Taiga, or not its API: the answer is not JSON. Check TAIGA_URL.',
+    );
+  }
+}
 
 /** The two ways this server changes Taiga. There is deliberately no DELETE. */
 export type WriteMethod = 'POST' | 'PATCH';
@@ -58,7 +119,7 @@ export class TaigaHttp {
     // Taiga pages lists by 30 unless told otherwise.
     const headers: Record<string, string> = options.everything ? { 'x-disable-pagination': 'True' } : {};
     const response = await this.#request('GET', path, query, headers);
-    return (await response.json()) as T;
+    return readJson<T>(response);
   }
 
   /** Whether this connection may create and change items. */
@@ -73,7 +134,7 @@ export class TaigaHttp {
       throw new TaigaError('This connection is read-only: changing Taiga is not switched on.', 403);
     }
     const response = await this.#request(method, path, {}, {}, body);
-    return (await response.json()) as T;
+    return readJson<T>(response);
   }
 
   /**
@@ -95,7 +156,7 @@ export class TaigaHttp {
       }
       throw error;
     }
-    const items = (await response.json()) as T[];
+    const items = await readJson<T[]>(response);
     const count = Number(response.headers.get('x-pagination-count') ?? Number.NaN);
     return { items, total: Number.isFinite(count) ? Math.max(count, items.length) : items.length };
   }
@@ -110,7 +171,7 @@ export class TaigaHttp {
       response = await this.#fetch(new URL(url), { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      throw new TaigaError(`Could not download the file (${reason}).`);
+      throw new TaigaError(`Could not download the file (${reason}). Try again in a moment.`);
     }
     if (!response.ok) {
       throw new TaigaError(
@@ -120,31 +181,7 @@ export class TaigaHttp {
         response.status,
       );
     }
-    const declared = Number(response.headers.get('content-length') ?? Number.NaN);
-    if (declared > maxBytes) {
-      await response.body?.cancel();
-      throw new TaigaError(tooLarge(declared, maxBytes), 413);
-    }
-    // The declared length may be missing or wrong: count while reading.
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    const reader = response.body?.getReader();
-    while (reader !== undefined) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel();
-        throw new TaigaError(tooLarge(size, maxBytes), 413);
-      }
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(size);
-    let at = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, at);
-      at += chunk.byteLength;
-    }
+    const bytes = await readBody(response, maxBytes, tooLarge, 'the file');
     return { bytes, type: response.headers.get('content-type') ?? undefined };
   }
 
@@ -231,8 +268,7 @@ export class TaigaHttp {
     if (status === 429)
       return new TaigaError('Taiga is rate-limiting requests. Wait a moment and try again.', 429);
     // Taiga explains most client errors in `_error_message`, and a rejected change field by field.
-    const detail = await response
-      .json()
+    const detail = await readJson<unknown>(response)
       .then(explain)
       .catch(() => '');
     return new TaigaError(`Taiga answered ${status} for ${path}${detail ? `: ${detail}` : ''}.`, status);
@@ -250,7 +286,7 @@ export class TaigaHttp {
     this.#token = undefined;
     if (refresh !== undefined) {
       const response = await this.#send('/auth/refresh', {}, {}, { refresh });
-      if (response.ok) return this.#remember((await response.json()) as RawAuth);
+      if (response.ok) return this.#remember(await readJson<RawAuth>(response));
       this.#refreshToken = undefined;
     }
     return this.#signIn();
@@ -280,7 +316,7 @@ export class TaigaHttp {
         response.status,
       );
     }
-    return this.#remember((await response.json()) as RawAuth);
+    return this.#remember(await readJson<RawAuth>(response));
   }
 
   #remember(auth: RawAuth): string {

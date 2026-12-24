@@ -2,6 +2,7 @@
 
 import { createHash } from 'node:crypto';
 import { SERVER_INFO } from '../server.js';
+import type { Operator } from './config.js';
 
 /**
  * The one script any page carries: copy buttons on the front page. The buttons start hidden, so
@@ -51,7 +52,20 @@ const TEXT = {
     username: 'Username or email',
     password: 'Password',
     submit: 'Sign in and allow',
-    passwordNote: 'Your password is sent to Taiga once to sign you in. This server does not store it.',
+    cancel: 'Cancel, do not sign in',
+    runBy: 'This server is run by',
+    runByUnknown: (host: string) =>
+      `Whoever runs ${host} has not said who they are. If you do not know, do not sign in.`,
+    notTaiga: 'It is not part of Taiga.',
+    about: 'What happens with my password and my data?',
+    aboutPoints: [
+      'Your password goes through this server to your Taiga once, to sign in. It is not stored or logged.',
+      'What the app asks for passes through this server on its way from Taiga to the app, and from there to the AI behind it. Nothing of it is saved in a database. A file that was read stays in memory for up to 10 minutes.',
+      'To stop, disconnect Taiga in the app. The connection ends by itself when Taiga’s own sign-in runs out, usually after 8 days without use.',
+    ],
+    sourceCode: 'Source code',
+    security: 'Report a problem',
+    selfHost: 'Run it on your own computer instead',
     returnsTo: (host: string) => `After signing in you are sent back to ${host}.`,
     returnsLocal: 'After signing in you are sent back to an app on this computer.',
     onlyIfYou: 'Continue only if you started this connection yourself, from that app.',
@@ -147,7 +161,20 @@ const TEXT = {
     username: 'Tên đăng nhập hoặc email',
     password: 'Mật khẩu',
     submit: 'Đăng nhập và cho phép',
-    passwordNote: 'Mật khẩu được gửi tới Taiga một lần để đăng nhập. Máy chủ này không lưu mật khẩu.',
+    cancel: 'Hủy, không đăng nhập',
+    runBy: 'Máy chủ này do',
+    runByUnknown: (host: string) =>
+      `Người vận hành ${host} chưa cho biết mình là ai. Nếu bạn không biết đó là ai, đừng đăng nhập.`,
+    notTaiga: 'Đây không phải sản phẩm của Taiga.',
+    about: 'Mật khẩu và dữ liệu của tôi được xử lý thế nào?',
+    aboutPoints: [
+      'Mật khẩu đi qua máy chủ này tới Taiga của bạn một lần để đăng nhập. Mật khẩu không được lưu hay ghi log.',
+      'Những gì ứng dụng hỏi sẽ đi qua máy chủ này, từ Taiga tới ứng dụng, rồi tới AI phía sau ứng dụng đó. Không có gì được lưu vào cơ sở dữ liệu. Tệp đã đọc được giữ trong bộ nhớ tối đa 10 phút.',
+      'Muốn dừng, hãy ngắt kết nối Taiga trong ứng dụng. Kết nối cũng tự hết hạn cùng phiên đăng nhập của Taiga, thường sau 8 ngày không dùng.',
+    ],
+    sourceCode: 'Mã nguồn',
+    security: 'Báo sự cố',
+    selfHost: 'Tự chạy trên máy của bạn',
     returnsTo: (host: string) => `Sau khi đăng nhập, bạn được đưa về ${host}.`,
     returnsLocal: 'Sau khi đăng nhập, bạn được đưa về một ứng dụng trên máy này.',
     onlyIfYou: 'Chỉ tiếp tục nếu chính bạn vừa bắt đầu kết nối này từ ứng dụng đó.',
@@ -298,8 +325,14 @@ input:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outl
 button { width: 100%; margin: 6px 0 16px; padding: 11px 16px; font: inherit; font-weight: 600; cursor: pointer;
   color: #ffffff; background: var(--primary); border: 0; border-radius: 10px; }
 button:hover { background: var(--primary-hover); }
+button.quiet { margin: 0 0 16px; color: var(--text); background: transparent; border: 1px solid var(--field); }
+button.quiet:hover { background: var(--inset); }
+.about { margin: 0 0 12px; }
+.about ul { margin: 0; padding: 0 16px 0 30px; font-size: 14px; color: var(--muted); }
+.links { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; font-size: 13px; }
 .error { padding: 10px 12px; color: var(--error); background: var(--error-bg); border-radius: 10px; }
 .note { margin: 0; font-size: 13px; }
+.operator { margin: 0 0 12px; font-size: 14px; }
 .returns { padding: 10px 12px; font-size: 14px; color: var(--text); background: var(--inset);
   border: 1px solid var(--line); border-radius: 10px; }
 small { display: block; margin-top: 6px; font-size: 13px; font-weight: 400; color: var(--muted); }
@@ -422,6 +455,10 @@ export interface LoginView {
   readonly returnsTo: string;
   /** The sealed authorization request, sent back with the form. */
   readonly request: string;
+  /** Who runs this server, when they said so. */
+  readonly operator?: Operator | undefined;
+  /** Host of this server, to name it when nobody said who runs it. */
+  readonly serverHost: string;
   readonly error?: LoginError | undefined;
   /** What was typed before, so a wrong password does not empty the form. */
   readonly username?: string | undefined;
@@ -429,6 +466,18 @@ export interface LoginView {
   readonly mayWrite?: boolean;
   /** The box was ticked before, so a wrong password does not untick it. */
   readonly write?: boolean;
+}
+
+const REPOSITORY = 'https://github.com/kiet0807/taiga-mcp';
+
+/** Who is asking for the password, in one line. */
+function runBy(lang: Lang, operator: Operator | undefined, serverHost: string): string {
+  const t = TEXT[lang];
+  if (operator === undefined) return `${escape(t.runByUnknown(serverHost))} ${escape(t.notTaiga)}`;
+  const name = `<strong>${escape(operator.name)}</strong>`;
+  const who =
+    operator.url === undefined ? name : `<a href="${escape(operator.url)}" rel="noreferrer">${name}</a>`;
+  return `${escape(t.runBy)} ${who}${lang === 'vi' ? ' vận hành' : ''}. ${escape(t.notTaiga)}`;
 }
 
 export function loginPage(view: LoginView): string {
@@ -478,7 +527,17 @@ ${
     : ''
 }<button type="submit">${escape(t.submit)}</button>
 </form>
-<p class="note">${escape(t.passwordNote)}</p>`,
+<form method="post" action="/login/cancel">
+<input type="hidden" name="request" value="${escape(view.request)}">
+<button type="submit" class="quiet">${escape(t.cancel)}</button>
+</form>
+<p class="note operator">${runBy(view.lang, view.operator, view.serverHost)}</p>
+<details class="about"><summary>${escape(t.about)}</summary>
+<ul>
+${t.aboutPoints.map((point) => `<li>${escape(point)}</li>`).join('\n')}
+</ul>
+</details>
+<p class="links"><a href="${REPOSITORY}" rel="noreferrer">${escape(t.sourceCode)}</a><a href="${REPOSITORY}/blob/main/SECURITY.md" rel="noreferrer">${escape(t.security)}</a><a href="${REPOSITORY}#setup" rel="noreferrer">${escape(t.selfHost)}</a></p>`,
   );
 }
 

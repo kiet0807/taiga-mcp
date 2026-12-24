@@ -482,13 +482,27 @@ describe('get_item', () => {
     );
   });
 
-  it('cuts a very long description and says how much is missing', async () => {
+  it('shows the first part of a very long description and says how to read on', async () => {
     const answer = await ask('get_item', { ref: 57 }, (call) =>
       call.path === '/issues/2001'
         ? json({ id: 2001, ref: 57, subject: 'Long', description: 'x'.repeat(4100) })
         : undefined,
     );
-    expect(answer).toContain(`${'x'.repeat(4000)}… [100 more characters not shown]`);
+    expect(answer).toContain(
+      `${'x'.repeat(4000)}\n[Not the whole text: characters 0 to 4000 of 4100. For the rest call get_item again with \`description_from\`: 4000.]`,
+    );
     expect(answer).not.toContain('x'.repeat(4001));
+  });
+
+  it('reads the rest of a long description from the character asked for', async () => {
+    const long = `${'x'.repeat(4000)}The end.`;
+    const answer = await ask('get_item', { ref: 57, description_from: 4000 }, (call) =>
+      call.path === '/issues/2001'
+        ? json({ id: 2001, ref: 57, subject: 'Long', description: long })
+        : undefined,
+    );
+    expect(answer).toBe(
+      'Issue #57: Long\n\nDescription:\nThe end.\n[This is the end of the text: characters 4000 to 4008 of 4008.]',
+    );
   });
 });

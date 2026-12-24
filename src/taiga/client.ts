@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import type { TaigaConfig } from '../config.js';
 import { fold, progress } from '../format.js';
 import { TaigaError, TaigaHttp, type Query } from './http.js';
-import { readFile, type FileContent } from './files.js';
+import { extension, type FileContent } from './files.js';
+import { readSafely, weigh } from './read-safely.js';
 import type {
   Activity,
   ActivityListing,
@@ -129,6 +131,10 @@ export interface ItemChange {
   readonly subject?: string | undefined;
   /** The whole new description: it replaces the old one. */
   readonly description?: string | undefined;
+  /** Changes to parts of the description, applied one after the other. */
+  readonly descriptionEdits?: readonly { readonly find: string; readonly replace: string }[] | undefined;
+  /** Said on purpose: the new description replaces one too long to be seen in one answer. */
+  readonly replaceLongDescription?: boolean | undefined;
   readonly status?: string | undefined;
   /** A member's name or username, "me", or "unassigned". */
   readonly assignedTo?: string | undefined;
@@ -214,9 +220,10 @@ function localDay(date: Date): string {
 }
 
 /**
- * Files already read, by the checksum of their content, so that reading a large file a part at a
- * time downloads and parses it once. Keyed by content, the cache cannot hand anyone a file they
- * could not read: only someone who can see a file with that checksum asks for it.
+ * Files already read, so that reading a large file a part at a time downloads and parses it once.
+ * The key is the Taiga it came from, the checksum of its content and its kind. The checksum is the
+ * one computed here, never the one Taiga claims, and the Taiga is part of the key, so a server
+ * someone set up themselves can neither plant a file for the users of another nor ask for theirs.
  */
 class FileCache {
   readonly #entries = new Map<string, { at: number; size: number; content: FileContent }>();
@@ -266,6 +273,47 @@ const fileCache = new FileCache(10 * 60_000, 64 * 1024 * 1024);
 /** For tests: forget every file read so far. */
 export function forgetFiles(): void {
   fileCache.clear();
+}
+
+/** How much of a description one answer of get_item shows; the rest is read a part at a time. */
+export const DESCRIPTION_SHOWN = 4000;
+
+/**
+ * The description after a change. Whoever sends a whole new text has to have seen the whole old
+ * one, or the part they did not see is lost: a text longer than one answer shows is only replaced
+ * when that is said in so many words.
+ */
+function newDescription(before: string, change: ItemChange): string {
+  if (change.description !== undefined) {
+    if (change.descriptionEdits !== undefined) {
+      throw new TaigaError('Pass either `description` or `description_edits`, not both.');
+    }
+    if (before.length > DESCRIPTION_SHOWN && change.replaceLongDescription !== true) {
+      throw new TaigaError(
+        `Nothing was changed: the description has ${before.length} characters and get_item shows the first ${DESCRIPTION_SHOWN}, ` +
+          'so replacing it could lose the rest. Use `description_edits` to change a part of it. To rewrite all of it, first read ' +
+          'it to the end (get_item with `description_from`), then call again with `replace_long_description`: true.',
+      );
+    }
+    return change.description;
+  }
+  let text = before.replace(/\r\n?/g, '\n');
+  for (const { find: wanted, replace } of change.descriptionEdits ?? []) {
+    const at = text.indexOf(wanted);
+    const quoted = `"${wanted.length > 80 ? `${wanted.slice(0, 80)}…` : wanted}"`;
+    if (at === -1) {
+      throw new TaigaError(
+        `Nothing was changed: the description does not contain ${quoted}. Copy the text exactly as get_item shows it.`,
+      );
+    }
+    if (text.includes(wanted, at + 1)) {
+      throw new TaigaError(
+        `Nothing was changed: ${quoted} is in the description more than once. Include more of the text around it.`,
+      );
+    }
+    text = text.slice(0, at) + replace + text.slice(at + wanted.length);
+  }
+  return text;
 }
 
 /**
@@ -578,19 +626,24 @@ export class TaigaClient {
     if (found.url === undefined) throw new TaigaError(`Taiga gave no address for "${found.name}".`);
 
     const now = this.#now().getTime();
-    const cached = found.sha1 === undefined ? undefined : fileCache.get(found.sha1, now);
+    const cacheKey = (sha1: string) => `${this.#baseUrl}|${sha1.toLowerCase()}|${extension(found.name)}`;
+    const cached = found.sha1 === undefined ? undefined : fileCache.get(cacheKey(found.sha1), now);
     if (cached !== undefined)
       return { item: `${capital(label)} of ${project.name}`, file: found, content: cached };
 
     const { bytes, type } = await this.#http.download(found.url, FILE_MAX_BYTES);
-    let content = await readFile(found.name, bytes, type);
+    let content = await readSafely(found.name, bytes, type);
     if (content.kind === 'image' && bytes.byteLength > IMAGE_MAX_BYTES) {
       content = {
         kind: 'unreadable',
         reason: `The image is ${(bytes.byteLength / (1024 * 1024)).toFixed(1)} MB; images are passed on up to ${IMAGE_MAX_BYTES / (1024 * 1024)} MB. Open it in Taiga instead.`,
       };
     }
-    if (found.sha1 !== undefined) fileCache.set(found.sha1, content, bytes.byteLength, now);
+    // "Busy" is about this moment, not about the file, so nothing unreadable is remembered.
+    if (content.kind !== 'unreadable') {
+      const sha1 = createHash('sha1').update(bytes).digest('hex');
+      fileCache.set(cacheKey(sha1), content, weigh(content), now);
+    }
     return { item: `${capital(label)} of ${project.name}`, file: found, content };
   }
 
@@ -985,11 +1038,12 @@ export class TaigaClient {
       if (subject === '') throw new TaigaError('The title cannot be empty.');
       set('subject', subject, 'Title', current.subject, subject);
     }
-    if (change.description !== undefined) {
+    if (change.description !== undefined || change.descriptionEdits !== undefined) {
       const before = current.description ?? '';
-      if (before.trim() !== change.description.trim()) {
-        body['description'] = change.description;
-        changed.push(['Description', characters(before), characters(change.description)]);
+      const after = newDescription(before, change);
+      if (before.trim() !== after.trim()) {
+        body['description'] = after;
+        changed.push(['Description', characters(before), characters(after)]);
       }
     }
     if (change.status !== undefined) {

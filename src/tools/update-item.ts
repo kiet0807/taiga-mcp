@@ -39,7 +39,30 @@ export function registerUpdateItem(server: McpServer, taiga: TaigaClient): void 
           .max(50_000)
           .optional()
           .describe(
-            'The whole new description: it replaces the old one. Start from the full text get_item showed and send all of it, changed where needed.',
+            'The whole new description: it replaces the old one, so anything you leave out is gone. To change a part of it use `description_edits`.',
+          ),
+        description_edits: z
+          .array(
+            z.object({
+              find: z
+                .string()
+                .min(1)
+                .max(10_000)
+                .describe('Text exactly as it stands in the description now. It must be there once only.'),
+              replace: z.string().max(50_000).describe('What to put in its place. Empty: take it out.'),
+            }),
+          )
+          .min(1)
+          .max(20)
+          .optional()
+          .describe(
+            'Change parts of the description and leave the rest as it is. The way to edit a long description; not together with `description`.',
+          ),
+        replace_long_description: z
+          .boolean()
+          .optional()
+          .describe(
+            'true: `description` may replace a description too long for one get_item answer. Only after reading all of it, and when the user wants the whole text rewritten.',
           ),
         status: name('New status name (get_project lists them). A closed status closes the item.'),
         assigned_to: assignee(
@@ -66,7 +89,10 @@ export function registerUpdateItem(server: McpServer, taiga: TaigaClient): void 
     answer(async (args) => {
       const { project: slug, ref: number, due_date: due, ...rest } = args;
       const fields = Object.keys(rest).filter(
-        (key) => key !== 'version' && rest[key as keyof typeof rest] !== undefined,
+        (key) =>
+          key !== 'version' &&
+          key !== 'replace_long_description' &&
+          rest[key as keyof typeof rest] !== undefined,
       );
       if (fields.length === 0 && due === undefined) {
         throw new TaigaError('Nothing to change: pass at least one field, e.g. `status`.');
@@ -77,6 +103,8 @@ export function registerUpdateItem(server: McpServer, taiga: TaigaClient): void 
           version: args.version,
           subject: args.subject,
           description: args.description,
+          descriptionEdits: args.description_edits,
+          replaceLongDescription: args.replace_long_description,
           status: args.status,
           assignedTo: args.assigned_to,
           sprint: args.sprint,

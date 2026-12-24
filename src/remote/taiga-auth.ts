@@ -1,4 +1,4 @@
-import { TaigaError } from '../taiga/http.js';
+import { readJson, TaigaError } from '../taiga/http.js';
 
 /** The tokens Taiga hands out at sign-in. Old Taiga versions have no refresh token. */
 export interface TaigaTokens {
@@ -7,6 +7,8 @@ export interface TaigaTokens {
 }
 
 const TIMEOUT_MS = 15_000;
+/** An answer to a sign-in is a few KB; whoever answers at a typed address may send anything. */
+const ANSWER_MAX_BYTES = 1024 * 1024;
 
 /** Sign-in and token renewal against one Taiga, on behalf of whoever is at the sign-in page. */
 export class TaigaAuth {
@@ -28,7 +30,7 @@ export class TaigaAuth {
     }
     if (!response.ok)
       throw new TaigaError(`Taiga answered ${response.status} to the sign-in.`, response.status);
-    return tokensOf(await response.json());
+    return tokensOf(await readJson(response, ANSWER_MAX_BYTES));
   }
 
   /** A new pair for a refresh token, or `undefined` when Taiga no longer accepts it. */
@@ -37,7 +39,7 @@ export class TaigaAuth {
     if (response.status === 400 || response.status === 401) return undefined;
     if (!response.ok)
       throw new TaigaError(`Taiga answered ${response.status} to the renewal.`, response.status);
-    return tokensOf(await response.json());
+    return tokensOf(await readJson(response, ANSWER_MAX_BYTES));
   }
 
   async #post(path: string, body: unknown): Promise<Response> {

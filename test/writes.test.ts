@@ -392,6 +392,67 @@ describe('update_item', () => {
     expect(text).toContain('- Assigned to: nobody → Võ Thị Linh');
   });
 
+  describe('with a description longer than one answer shows', () => {
+    const long = `${'x'.repeat(4000)}\r\nThe end: ask Linh.`;
+    const override = (request: Call) =>
+      request.method === 'GET' && request.path === '/tasks/4001'
+        ? json({ id: 4001, ref: 70, subject: 'Ask the bank', version: 7, project: 10, description: long })
+        : undefined;
+
+    it('refuses to replace it, since the end was not shown', async () => {
+      const { text, isError, writes } = await call(
+        'update_item',
+        { ref: 70, description: 'x'.repeat(4000) },
+        { override },
+      );
+      expect(isError).toBe(true);
+      expect(text).toContain('Nothing was changed: the description has 4020 characters');
+      expect(text).toContain('`description_edits`');
+      expect(writes).toEqual([]);
+    });
+
+    it('replaces it when that is said on purpose', async () => {
+      const { writes } = await call(
+        'update_item',
+        { ref: 70, description: 'Short now.', replace_long_description: true },
+        { override },
+      );
+      expect(writes[0]?.body).toEqual({ description: 'Short now.', version: 7 });
+    });
+
+    it('changes a part of it and keeps the rest', async () => {
+      const { writes } = await call(
+        'update_item',
+        {
+          ref: 70,
+          description_edits: [
+            { find: 'ask Linh', replace: 'ask Kiet' },
+            { find: 'Kiet.', replace: 'Kiet, $& today.' },
+          ],
+        },
+        { override },
+      );
+      expect(writes[0]?.body).toEqual({
+        description: `${'x'.repeat(4000)}\nThe end: ask Kiet, $& today.`,
+        version: 7,
+      });
+    });
+
+    it.each([
+      ['not there', 'does not contain "not there"'],
+      ['xx', 'is in the description more than once'],
+    ])('changes nothing when the text to change is unclear: %s', async (find, message) => {
+      const { text, isError, writes } = await call(
+        'update_item',
+        { ref: 70, description_edits: [{ find, replace: '' }] },
+        { override },
+      );
+      expect(isError).toBe(true);
+      expect(text).toContain(message);
+      expect(writes).toEqual([]);
+    });
+  });
+
   it('replaces the description and says how long it was and is, not what it says', async () => {
     const { text, writes } = await call('update_item', { ref: 70, description: 'Use the new key.' });
     expect(writes[0]?.body).toEqual({ description: 'Use the new key.', version: 7 });

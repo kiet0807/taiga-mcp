@@ -6,12 +6,14 @@ import {
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createServer } from '../server.js';
 import { TaigaClient } from '../taiga/client.js';
 import { TaigaError } from '../taiga/http.js';
 import { guardedFetch, TAIGA_CLOUD_API, taigaAddress } from './guard.js';
 import { expiredPage, homePage, loginPage, SCRIPT_HASH, type Lang, type LoginError } from './pages.js';
+import type { Operator } from './config.js';
 import { READ, TaigaOAuthProvider, WRITE } from './provider.js';
 import { Sealer } from './seal.js';
 import { TaigaAuth } from './taiga-auth.js';
@@ -29,10 +31,17 @@ export interface AppOptions {
   readonly publicUrl: URL;
   readonly secret: string;
   readonly trustProxy?: number;
+  /** Who runs this server, shown on the sign-in page. */
+  readonly operator?: Operator | undefined;
+  /** Most requests one connection may send to `/mcp` in a minute. */
+  readonly requestsPerMinute?: number;
   /** For tests: a stand-in for Taiga, and a clock. */
   readonly fetch?: typeof fetch;
   readonly now?: () => Date;
 }
+
+/** Far more than a conversation needs, even with several tools at once. */
+const REQUESTS_PER_MINUTE = 120;
 
 const EXPIRED_HINT =
   'The Taiga sign-in behind this connection has expired. Disconnect the Taiga connector and connect it again to sign in.';
@@ -101,6 +110,9 @@ export function createApp(options: AppOptions): Express {
   const seconds = () => Math.floor(now().getTime() / 1000);
   const mcpUrl = new URL('/mcp', options.publicUrl);
 
+  const { operator } = options;
+  const serverHost = options.publicUrl.host;
+
   const provider = new TaigaOAuthProvider({
     sealer: new Sealer(options.secret, seconds),
     taigaAt: (baseUrl) => new TaigaAuth(baseUrl, fetchImpl),
@@ -109,7 +121,18 @@ export function createApp(options: AppOptions): Express {
     allowWrites,
     now: seconds,
     showLogin: (res, view) =>
-      sendPage(res, 200, loginPage({ lang: langOf(res.req), fixedHost, address: options.taigaUrl, ...view })),
+      sendPage(
+        res,
+        200,
+        loginPage({
+          lang: langOf(res.req),
+          fixedHost,
+          operator,
+          serverHost,
+          address: options.taigaUrl,
+          ...view,
+        }),
+      ),
   });
 
   const app = express();
@@ -144,6 +167,8 @@ export function createApp(options: AppOptions): Express {
       loginPage({
         lang: langOf(req),
         fixedHost,
+        operator,
+        serverHost,
         address,
         ...asker,
         request,
@@ -210,6 +235,18 @@ export function createApp(options: AppOptions): Express {
     },
   );
 
+  // Its own small form, so that a password already typed is not sent along.
+  app.post(
+    '/login/cancel',
+    express.urlencoded({ extended: false, limit: '16kb' }),
+    (req: Request, res: Response) => {
+      const { request } = (req.body ?? {}) as Record<string, unknown>;
+      const back = typeof request === 'string' ? provider.cancelLogin(request) : undefined;
+      if (back === undefined) sendPage(res, 400, expiredPage(langOf(req)));
+      else res.set('Cache-Control', 'no-store').redirect(302, back);
+    },
+  );
+
   /* ------------------------------- the tools ------------------------------- */
 
   const bearer = requireBearerAuth({
@@ -234,30 +271,55 @@ export function createApp(options: AppOptions): Express {
     next();
   });
 
-  app.post('/mcp', bearer, express.json({ limit: '1mb' }), async (req: Request, res: Response) => {
-    const { taigaUrl: baseUrl, taigaToken: token, write } = req.auth?.extra ?? {};
-    if (typeof baseUrl !== 'string' || typeof token !== 'string') {
-      res.status(401).json({ error: 'invalid_token' });
-      return;
-    }
-    // A server and a Taiga client per request: nothing one person reads is kept for the next.
-    const server = createServer(
-      new TaigaClient({ baseUrl, token, expiredHint: EXPIRED_HINT, write: write === true }, fetchImpl, now),
-      allowWrites && write !== true
-        ? {
-            howToAllowWrites:
-              'disconnect the Taiga connector, connect it again, and tick the box on the sign-in page that allows changes.',
-          }
-        : {},
-    );
-    const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
-    res.on('close', () => {
-      void transport.close();
-      void server.close();
-    });
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
+  // Per connection, not per address: the people of one AI app may all come from the same few.
+  const perConnection = rateLimit({
+    windowMs: 60 * 1000,
+    limit: options.requestsPerMinute ?? REQUESTS_PER_MINUTE,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) =>
+      createHash('sha256')
+        .update(req.auth?.token ?? '')
+        .digest('base64url'),
+    handler: (_req, res) => {
+      res.status(429).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Too many requests in one minute. Wait a moment and go on.' },
+        id: null,
+      });
+    },
   });
+
+  app.post(
+    '/mcp',
+    bearer,
+    perConnection,
+    express.json({ limit: '1mb' }),
+    async (req: Request, res: Response) => {
+      const { taigaUrl: baseUrl, taigaToken: token, write } = req.auth?.extra ?? {};
+      if (typeof baseUrl !== 'string' || typeof token !== 'string') {
+        res.status(401).json({ error: 'invalid_token' });
+        return;
+      }
+      // A server and a Taiga client per request: nothing one person reads is kept for the next.
+      const server = createServer(
+        new TaigaClient({ baseUrl, token, expiredHint: EXPIRED_HINT, write: write === true }, fetchImpl, now),
+        allowWrites && write !== true
+          ? {
+              howToAllowWrites:
+                'disconnect the Taiga connector, connect it again, and tick the box on the sign-in page that allows changes.',
+            }
+          : {},
+      );
+      const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
+      res.on('close', () => {
+        void transport.close();
+        void server.close();
+      });
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    },
+  );
 
   // No sessions and no server-sent stream: the endpoint only answers POST.
   app.all('/mcp', (_req: Request, res: Response) => {

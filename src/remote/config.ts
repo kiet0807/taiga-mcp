@@ -1,5 +1,12 @@
 import { ConfigError, flag, normalizeBaseUrl, read, type Env } from '../config.js';
 
+/** The person or team that runs a hosted server, and where to reach them. */
+export interface Operator {
+  readonly name: string;
+  /** A web page or a mailto: address. */
+  readonly url: string | undefined;
+}
+
 /** What the hosted server needs to know. Read once from the environment at start-up. */
 export interface RemoteConfig {
   /**
@@ -18,9 +25,25 @@ export interface RemoteConfig {
   readonly publicUrl: URL;
   /** Key material for everything the server seals. Changing it signs everyone out. */
   readonly secret: string;
+  /** Who runs this server, shown where it asks for a password. */
+  readonly operator: Operator | undefined;
   readonly port: number;
   /** How many proxies sit in front of the server (so the visitor's address is read correctly). */
   readonly trustProxy: number;
+}
+
+function readOperator(env: Env): Operator | undefined {
+  const name = read(env, 'OPERATOR_NAME');
+  const url = read(env, 'OPERATOR_URL');
+  if (url !== undefined && !/^(https:\/\/|mailto:)\S+$/.test(url)) {
+    throw new ConfigError('OPERATOR_URL must start with https:// or mailto:.');
+  }
+  if (name === undefined) {
+    if (url !== undefined)
+      throw new ConfigError('OPERATOR_URL needs OPERATOR_NAME: who is it the address of?');
+    return undefined;
+  }
+  return { name, url };
 }
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1']);
@@ -79,6 +102,7 @@ export function loadRemoteConfig(env: Env = process.env): RemoteConfig {
     allowWrites,
     publicUrl,
     secret,
+    operator: readOperator(env),
     port: wholeNumber(env, 'PORT', 3000),
     // A hosted server sits behind the host's proxy; a local one is reached directly.
     trustProxy: wholeNumber(env, 'TRUST_PROXY', local ? 0 : 1),

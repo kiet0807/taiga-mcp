@@ -5,7 +5,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ConfigError } from '../src/config.js';
-import { createApp } from '../src/remote/app.js';
+import { createApp, type AppOptions } from '../src/remote/app.js';
 import { loadRemoteConfig } from '../src/remote/config.js';
 import { guardedFetch, isPublicAddress, taigaAddress } from '../src/remote/guard.js';
 import { TaigaOAuthProvider } from '../src/remote/provider.js';
@@ -37,7 +37,9 @@ afterEach(async () => {
  * for the one Taiga at `BASE`; `anyTaiga` lets each person type an address instead.
  */
 async function start(
-  setup: { anyTaiga?: boolean; taigaUrl?: string | undefined; allowWrites?: boolean } = { taigaUrl: BASE },
+  setup: Partial<
+    Pick<AppOptions, 'anyTaiga' | 'taigaUrl' | 'allowWrites' | 'operator' | 'requestsPerMinute'>
+  > = { taigaUrl: BASE },
 ) {
   const clock = { now: START };
   const seconds = () => Math.floor(clock.now.getTime() / 1000);
@@ -323,6 +325,53 @@ describe('the hosted server', () => {
     expect(await used(kiet)).toEqual(new Set(['kiet-access-1']));
     expect(await used(linh)).toEqual(new Set(['linh-access-2']));
     expect(await used(kiet)).toEqual(new Set(['kiet-access-1']));
+  });
+
+  it('says who runs the server, that it is not Taiga, and where to check', async () => {
+    const operator = { name: 'Acme <IT>', url: 'mailto:it@acme.example' };
+    const named = await start({ taigaUrl: BASE, operator });
+    const { html } = await openLogin(named.base, await register(named.base));
+    expect(html).toContain(
+      'This server is run by <a href="mailto:it@acme.example" rel="noreferrer"><strong>Acme &lt;IT&gt;</strong></a>. It is not part of Taiga.',
+    );
+    expect(html).toContain('href="https://github.com/kiet0807/taiga-mcp"');
+    expect(html).toContain('It is not stored or logged.');
+
+    const unnamed = await start();
+    const page = await openLogin(unnamed.base, await register(unnamed.base));
+    expect(page.html).toContain(
+      `Whoever runs ${new URL(unnamed.base).host} has not said who they are. If you do not know, do not sign in.`,
+    );
+  });
+
+  it('lets a person turn back, and tells the app so', async () => {
+    const { base, calls } = await start();
+    const { request } = await openLogin(base, await register(base));
+
+    const response = await fetch(`${base}/login/cancel`, form({ request }));
+    expect(response.status).toBe(302);
+    expect(response.headers.get('location')).toBe(`${REDIRECT}?error=access_denied&state=state-123`);
+    expect(calls).toEqual([]);
+
+    // Only with a request this server sealed: it sends nobody to an address made up by others.
+    const forged = await fetch(`${base}/login/cancel`, form({ request: 'https://evil.example' }));
+    expect(forged.status).toBe(400);
+    expect(forged.headers.get('location')).toBeNull();
+  });
+
+  it('slows down one connection that asks too much, and no other', async () => {
+    const { base } = await start({ taigaUrl: BASE, requestsPerMinute: 2 });
+    const kiet = (await connectAs(base, 'kiet')).tokens.access_token;
+    const linh = (await connectAs(base, 'linh')).tokens.access_token;
+
+    expect([(await post(base, kiet)).status, (await post(base, kiet)).status]).toEqual([200, 200]);
+    const refused = await post(base, kiet);
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('retry-after')).toMatch(/^\d+$/);
+    expect(await refused.json()).toMatchObject({
+      error: { message: 'Too many requests in one minute. Wait a moment and go on.' },
+    });
+    expect((await post(base, linh)).status).toBe(200);
   });
 
   it('shows the form again after a wrong password, without sending the app anything', async () => {
@@ -982,6 +1031,7 @@ describe('the hosted configuration', () => {
       allowWrites: false,
       publicUrl: new URL('https://mcp.example'),
       secret: SECRET,
+      operator: undefined,
       port: 3000,
       trustProxy: 1,
     });
@@ -990,6 +1040,7 @@ describe('the hosted configuration', () => {
       trustProxy: 0,
     });
     expect(loadRemoteConfig({ ...env, ALLOW_WRITES: 'true' }).allowWrites).toBe(true);
+    expect(loadRemoteConfig({ ...env, OPERATOR_NAME: 'Acme IT' }).operator).toEqual({ name: 'Acme IT' });
   });
 
   it.each([
@@ -1001,6 +1052,8 @@ describe('the hosted configuration', () => {
     [{ ...env, TAIGA_URL: undefined }, 'TAIGA_URL is not set'],
     [{ ...env, ANY_TAIGA: 'maybe' }, 'ANY_TAIGA must be true or false'],
     [{ ...env, ALLOW_WRITES: 'yes' }, 'ALLOW_WRITES must be true or false'],
+    [{ ...env, OPERATOR_NAME: 'Acme IT', OPERATOR_URL: 'javascript:x' }, 'OPERATOR_URL must start with'],
+    [{ ...env, OPERATOR_URL: 'https://acme.example' }, 'OPERATOR_URL needs OPERATOR_NAME'],
     [{ ...env, PORT: 'abc' }, 'PORT must be a whole number'],
   ])('says what is wrong with %o', (bad, message) => {
     expect(() => loadRemoteConfig(bad)).toThrow(ConfigError);

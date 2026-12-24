@@ -262,6 +262,16 @@ export class TaigaOAuthProvider implements OAuthServerProvider {
     return { kind: 'redirect', url: url.href };
   }
 
+  /** The person chose not to sign in: where to send them, so that the app hears of it. */
+  cancelLogin(request: string): string | undefined {
+    const pending = this.#sealer.open<PendingLogin>('login', request)?.data;
+    if (pending === undefined) return undefined;
+    const url = new URL(pending.redirectUri);
+    url.searchParams.set('error', 'access_denied');
+    if (pending.state !== undefined) url.searchParams.set('state', pending.state);
+    return url.href;
+  }
+
   async challengeForAuthorizationCode(client: OAuthClientInformationFull, authorizationCode: string) {
     return this.#code(client, authorizationCode).codeChallenge;
   }

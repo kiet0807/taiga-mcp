@@ -204,6 +204,10 @@ The details are in `updateItem()` in [`client.ts`](../src/taiga/client.ts) and t
 a story or a sprint (otherwise it appears on no board); a task created on a story joins the story's sprint. If a story
 is created but adding it to its epic fails, the answer says "it was created, do not create it again".
 
+**A long description:** `get_item` shows the first 4,000 characters and says how to read on (`description_from`). A longer
+one is not replaced by accident: `update_item` changes parts of it (`description_edits`), or needs
+`replace_long_description` to overwrite it all.
+
 **`add_comment`:** a `PATCH` with a `comment` field and the current version (a comment never conflicts).
 
 **A connection lost while writing:** the answer says "the change may have been made, check before trying again", so the
@@ -216,7 +220,8 @@ AI does not create a duplicate.
  get_attachment {ref:42, file:1}
    ├─ download (no Taiga token sent; at most 10 MB, images at most 3 MB)
    ├─ files.ts: xlsx/docx/pptx → unzip, read the XML; PDF → pdf.js (unpdf); CSV, text → by line; images → as they are
-   ├─ kept for 10 minutes by the file's sha1 (64 MB at most), so the next part needs no new download
+   │    Office files and PDFs in a thread of their own (read-safely.ts, isolate.ts): 20 seconds, 256 MB, two at a time
+   ├─ kept for 10 minutes by the Taiga's address and the file's sha1, computed here (64 MB at most)
    └─ file-view.ts: small → whole; large → an OVERVIEW first (which sheets, how many rows, the first rows; how many pages…)
                     then the AI asks for the part it needs: {sheet, rows:"120-300"} / {pages:"3-5"} / {find:"word"}
 ```

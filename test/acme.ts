@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { TaigaClient } from '../src/taiga/client.js';
 import { BASE, fakeTaiga, json, paged, USER, type Call } from './fake-taiga.js';
 import { pdfWith, PNG } from './fake-files.js';
@@ -238,6 +239,9 @@ const TASK_DETAIL = {
   version: 7,
 };
 
+const sha1 = (bytes: Uint8Array) => createHash('sha1').update(bytes).digest('hex');
+export const BANK_REPLY = pdfWith(['Dear Acme,', 'The sandbox key is ready.']);
+
 const STORY_DETAIL = {
   ...STORIES[1],
   description: 'When a card payment fails, retry it **three times** over 24 hours.\n',
@@ -262,7 +266,7 @@ const STORY_FILES = [
     url: 'https://taiga.example/files/bank-reply.pdf',
     description: 'What the bank answered',
     is_deprecated: false,
-    sha1: 'a1b2c3',
+    sha1: sha1(BANK_REPLY),
   },
   {
     name: 'old-flow.png',
@@ -278,7 +282,7 @@ const ISSUE_FILES = [
     name: 'total.png',
     size: PNG.byteLength,
     url: `${BASE}/files/total.png`,
-    sha1: 'png1',
+    sha1: sha1(PNG),
     is_deprecated: false,
   },
   {
@@ -293,7 +297,7 @@ const ISSUE_FILES = [
 /** What the stored files hold, by path below the host. */
 export const FILES: Record<string, { body: Uint8Array; type: string; length?: number }> = {
   '/files/bank-reply.pdf': {
-    body: pdfWith(['Dear Acme,', 'The sandbox key is ready.']),
+    body: BANK_REPLY,
     type: 'application/pdf',
   },
   '/files/total.png': { body: PNG, type: 'image/png' },

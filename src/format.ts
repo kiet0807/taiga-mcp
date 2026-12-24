@@ -121,6 +121,24 @@ export function fileSize(bytes: number): string {
 export const fold = (value: string) =>
   value.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replaceAll('đ', 'd');
 
+/**
+ * A part of a long text from character `from` on, saying how to read on: `again` words the call,
+ * e.g. (from) => `get_item with \`description_from\`: ${from}`.
+ */
+export function part(value: string, from: number, max: number, again: (from: number) => string): string {
+  if (from === 0 && value.length <= max) return value;
+  if (from >= value.length) return `(the text ends at character ${value.length}; nothing after ${from})`;
+  let end = Math.min(value.length, from + max);
+  // Never between the two halves of one character, such as an emoji.
+  if (/[\uD800-\uDBFF]/.test(value[end - 1] ?? '') && end < value.length) end--;
+  const rest = value.length - end;
+  const note =
+    rest > 0
+      ? `[Not the whole text: characters ${from} to ${end} of ${value.length}. For the rest call ${again(end)}.]`
+      : `[This is the end of the text: characters ${from} to ${end} of ${value.length}.]`;
+  return `${value.slice(from, end)}\n${note}`;
+}
+
 /** Long text cut to `max` characters, saying how much was left out. */
 export function truncate(value: string, max: number): string {
   if (value.length <= max) return value;

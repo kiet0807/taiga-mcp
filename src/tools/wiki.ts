@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { answer, list, plural, truncate } from '../format.js';
+import { answer, list, part, plural } from '../format.js';
 import type { TaigaClient } from '../taiga/client.js';
 import type { WikiPageSummary } from '../taiga/types.js';
 import { limit, page, project, READ_ONLY } from './shared.js';
@@ -56,6 +56,12 @@ export function registerWiki(server: McpServer, taiga: TaigaClient): void {
       inputSchema: {
         project,
         page: z.string().min(1).describe('Slug of the page, e.g. "home", or its title in the wiki menu.'),
+        from: z
+          .number()
+          .int()
+          .min(0)
+          .default(0)
+          .describe('For a long page: the character to go on from, as the previous answer says.'),
       },
       annotations: READ_ONLY,
     },
@@ -69,7 +75,9 @@ export function registerWiki(server: McpServer, taiga: TaigaClient): void {
       return [
         `Wiki page ${wiki.title ? `"${wiki.title}" (slug: ${wiki.slug})` : wiki.slug} of ${wiki.project}`,
         facts.join('\n'),
-        wiki.content ? truncate(wiki.content, PAGE_MAX) : '(empty)',
+        wiki.content
+          ? part(wiki.content, args.from, PAGE_MAX, (next) => `get_wiki_page again with \`from\`: ${next}`)
+          : '(empty)',
       ]
         .filter(Boolean)
         .join('\n\n');

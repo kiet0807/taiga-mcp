@@ -1,3 +1,4 @@
+import { zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 import { csvSheet, readFile, type FileContent } from '../src/taiga/files.js';
 import { BUDGET, parseRange, view } from '../src/tools/file-view.js';
@@ -243,3 +244,99 @@ describe('showing part of a file', () => {
 });
 
 const xlsxContent = readable(await readFile('b.xlsx', xlsx()));
+
+describe('files made to be expensive', () => {
+  const sheet = (cells: string) =>
+    zipSync({
+      'xl/workbook.xml': text('<workbook><sheets><sheet name="A" r:id="r1"/></sheets></workbook>'),
+      'xl/_rels/workbook.xml.rels': text(
+        '<Relationships><Relationship Id="r1" Target="worksheets/a.xml"/></Relationships>',
+      ),
+      'xl/sharedStrings.xml': text('<sst>' + '<si>'.repeat(80_000)),
+      'xl/worksheets/a.xml': text(`<worksheet><sheetData>${cells}</sheetData></worksheet>`),
+    });
+
+  it('reads tags that never close in no time', async () => {
+    const started = performance.now();
+    await readFile('a.xlsx', sheet('<row>'.repeat(80_000)));
+    await readFile('a.docx', zipSync({ 'word/document.xml': text('<w:t '.repeat(200_000)) }));
+    await readFile('a.docx', zipSync({ 'word/document.xml': text('<w:t>'.repeat(200_000)) }));
+    // A backtracking reader took some 10 seconds; this leaves room for a slow machine.
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it('leaves out a cell in a column no spreadsheet has', async () => {
+    const cells =
+      '<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>2</v></c><c r="XFE1"><v>3</v></c><c r="ZZZZZZ1"><v>4</v></c></row>';
+    const book = readable(await readFile('wide.xlsx', sheet(cells)));
+    if (book.kind !== 'sheets') throw new Error(book.kind);
+    const row = book.sheets[0]?.rows[0]?.cells ?? [];
+    expect(row).toHaveLength(16_384);
+    expect([row[0], row.at(-1)]).toEqual(['1', '2']);
+  });
+
+  it('keeps no more than a million cells of one file, gaps included', async () => {
+    const cells = Array.from(
+      { length: 200 },
+      (_, i) => `<row r="${i + 1}"><c r="XFD${i + 1}"><v>1</v></c></row>`,
+    );
+    const book = readable(await readFile('gaps.xlsx', sheet(cells.join(''))));
+    if (book.kind !== 'sheets') throw new Error(book.kind);
+    expect(book.sheets[0]?.totalRows).toBe(200);
+    expect(book.sheets[0]?.rows).toHaveLength(61);
+  });
+
+  it('reads the first 300 pages of a longer PDF, and says how many there are', async () => {
+    const pdf = readable(
+      await readFile('long.pdf', pdfWith(Array.from({ length: 320 }, (_, i) => `P${i + 1}`))),
+    );
+    if (pdf.kind !== 'pages') throw new Error(pdf.kind);
+    expect([pdf.totalPages, pdf.pages.length, pdf.pages.at(-1)]).toEqual([320, 300, 'P300']);
+  });
+});
+
+describe('what a sheet shows', () => {
+  const book = (cells: string) =>
+    zipSync({
+      'xl/workbook.xml': text('<workbook><sheets><sheet name="A" r:id="r1"/></sheets></workbook>'),
+      'xl/_rels/workbook.xml.rels': text(
+        '<Relationships><Relationship Id="r1" Target="worksheets/a.xml"/></Relationships>',
+      ),
+      'xl/styles.xml': text(
+        '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="[h]:mm"/></numFmts><cellStyleXfs><xf numFmtId="0"/></cellStyleXfs>' +
+          '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="9"/><xf numFmtId="164"/></cellXfs></styleSheet>',
+      ),
+      'xl/worksheets/a.xml': text(`<worksheet><sheetData>${cells}</sheetData></worksheet>`),
+    });
+  const rows = async (cells: string) => {
+    const content = readable(await readFile('a.xlsx', book(cells)));
+    return content.kind === 'sheets' ? content.sheets[0]?.rows : undefined;
+  };
+
+  it('writes dates, shares and lengths of time the way the sheet does', async () => {
+    expect(
+      await rows(
+        '<row r="1"><c r="A1" s="0"><v>46093</v></c><c r="B1" s="1"><v>46093</v></c><c r="C1" s="2"><v>46093.5</v></c>' +
+          '<c r="D1" s="3"><v>0.45</v></c><c r="E1" s="4"><v>1.5</v></c></row>',
+      ),
+    ).toEqual([{ n: 1, cells: ['46093', '2026-03-12', '2026-03-12 12:00', '45%', '36:00:00'] }]);
+  });
+
+  it('does not lose the row after an empty one', async () => {
+    expect(
+      await rows(
+        '<row r="1"/><row r="2"><c r="A2"><v>7</v></c></row><row r="3" ht="5"/><row r="4"><c r="A4"><v>8</v></c></row>',
+      ),
+    ).toEqual([
+      { n: 2, cells: ['7'] },
+      { n: 4, cells: ['8'] },
+    ]);
+  });
+});
+
+it('does not take a file for an image because of its name', async () => {
+  expect(await readFile('fake.png', text('<svg onload="x"/>'))).toEqual({
+    kind: 'unreadable',
+    reason: 'The file is named .png, but there is no such image in it.',
+  });
+});

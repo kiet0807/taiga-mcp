@@ -249,7 +249,7 @@ describe('one item', () => {
           name: 'bank-reply.pdf',
           size: 86_016,
           url: 'https://taiga.example/files/bank-reply.pdf',
-          sha1: 'a1b2c3',
+          sha1: expect.stringMatching(/^[0-9a-f]{40}$/) as unknown,
           note: 'What the bank answered',
         },
       ],

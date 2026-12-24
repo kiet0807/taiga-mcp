@@ -190,7 +190,7 @@ function viewSheets(content: Extract<Readable, { kind: 'sheets' }>, selection: S
 
 const cutNote = (sheet: Sheet) =>
   sheet.rows.length < sheet.totalRows
-    ? `Only the first ${sheet.rows.length} of ${sheet.totalRows} rows of "${sheet.name}" can be read; use \`find\` to reach the rest.`
+    ? `Only the first ${sheet.rows.length} of ${sheet.totalRows} rows of "${sheet.name}" can be read here; open the file in Taiga for the rest.`
     : undefined;
 
 const clipBudget = (text: string) =>

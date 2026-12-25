@@ -260,7 +260,7 @@ What a person sees when an app connects (made-up values):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/sign-in-dark.png">
-  <img src="docs/sign-in-light.png" width="380" alt="The sign-in page. It names the app asking for access (Claude) and the site the person is sent back to (claude.ai), asks for the Taiga address, username and password, and has an unticked box that would also allow changes.">
+  <img src="docs/sign-in-light.png" width="380" alt="The sign-in page. It names the app asking for access (Claude) and the site the person is sent back to (claude.ai), asks for the Taiga address, username and password, and has an unticked box that would also allow changes. Below are a button to turn back and the name of who runs the server.">
 </picture>
 
 - **Taiga has no OAuth of its own**, so the server puts a standard OAuth 2.1 sign-in (PKCE, dynamic client registration) in front of Taiga's username and password. People type their Taiga password into this server's page. It is passed to Taiga once, over HTTPS, and is never stored or logged. Run the server only where the people using it would trust it with that.
